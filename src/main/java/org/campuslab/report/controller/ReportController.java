@@ -2,6 +2,7 @@ package org.campuslab.report.controller;
 
 import lombok.RequiredArgsConstructor;
 import org.campuslab.report.dto.BookingHourlyMetricResponse;
+import org.campuslab.report.dto.CycleTimeResponse;
 import org.campuslab.report.dto.ResourceUsageMetricResponse;
 import org.campuslab.report.service.KpiReportService;
 import org.springframework.http.ResponseEntity;
@@ -34,5 +35,20 @@ public class ReportController {
             return ResponseEntity.badRequest().build();
         }
         return ResponseEntity.ok(kpiReportService.getTopResources(7));
+    }
+
+    /**
+     * Tiempo de ciclo de las reservas (solicitud -> devolución), calculado con los resúmenes de audit.timeline.
+     * range: last24h, last7d (por defecto) o last30d.
+     */
+    @GetMapping("/cycle-time")
+    public ResponseEntity<CycleTimeResponse> getCycleTime(
+            @RequestParam(defaultValue = "last7d") String range) {
+        return switch (range) {
+            case "last24h" -> ResponseEntity.ok(kpiReportService.getCycleTime(1));
+            case "last7d" -> ResponseEntity.ok(kpiReportService.getCycleTime(7));
+            case "last30d" -> ResponseEntity.ok(kpiReportService.getCycleTime(30));
+            default -> ResponseEntity.badRequest().build();
+        };
     }
 }

@@ -1,29 +1,36 @@
 package org.campuslab.report.messaging.consumer;
 
-import com.fasterxml.jackson.core.JsonProcessingException;
-import com.fasterxml.jackson.databind.JavaType;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import lombok.RequiredArgsConstructor;
-import org.campuslab.report.dto.BookingEventEnvelope;
+import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.campuslab.report.dto.BookingEventPayload;
+import org.campuslab.report.dto.EventEnvelope;
+import org.campuslab.report.messaging.support.EventParser;
 import org.campuslab.report.service.KpiReportService;
 import org.springframework.kafka.annotation.KafkaListener;
 import org.springframework.stereotype.Component;
 
+/**
+ * Consume los eventos de reserva (bookings.events) y alimenta los KPIs: reservas por hora y uso de recursos.
+ *
+ * Es solo la capa de mensajería: interpreta y valida el mensaje ({@link EventParser}) y delega en
+ * {@link KpiReportService}, donde vive la lógica.
+ *
+ * Consumer group "report-group" (spring.kafka.consumer.group-id): las instancias de este servicio comparten el grupo y
+ * se reparten las particiones del tópico; audit-group lee el mismo tópico de forma independiente.
+ *
+ * Errores (ver KafkaConsumerConfig): un mensaje inválido va directo a bookings.events.DLT; una falla transitoria
+ * (p. ej. la base de datos) se reintenta con backoff y, si se agota, también va a la DLT.
+ */
 @Component
 @RequiredArgsConstructor
 public class BookingEventConsumer {
-    private final ObjectMapper objectMapper;
+
+    private final EventParser parser;
     private final KpiReportService kpiReportService;
 
-    @KafkaListener(topics = "bookings.events", groupId = "report-group")
-    public void consume(String message) throws JsonProcessingException {
-        JavaType envelopeType = objectMapper.getTypeFactory().constructParametricType(
-                BookingEventEnvelope.class, BookingEventPayload.class);
-        BookingEventEnvelope<BookingEventPayload> envelope = objectMapper.readValue(message, envelopeType);
-        if (envelope.eventId() == null || envelope.timestamp() == null || envelope.payload() == null) {
-            throw new IllegalArgumentException("El evento Kafka no contiene envelope o payload obligatorio");
-        }
+    @KafkaListener(topics = "${campuslab.report.bookings-topic}", groupId = "${spring.kafka.consumer.group-id}")
+    public void consume(ConsumerRecord<String, String> record) {
+        EventEnvelope<BookingEventPayload> envelope = parser.bookingEvent(record);
         kpiReportService.processBookingEvent(envelope.eventId(), envelope.timestamp(), envelope.payload());
     }
 }

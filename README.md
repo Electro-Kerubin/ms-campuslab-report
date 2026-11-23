@@ -244,3 +244,55 @@ src/
 
 **Última actualización:** *(actualizar en cada cambio relevante)*
 # ms-campuslab-report
+
+---
+
+## 🧾 Cómo funciona este servicio
+
+Calcula los KPIs del panel de operaciones **consumiendo Kafka**, sin tocar la base de reservas (así no bloquea el núcleo del sistema).
+
+```
+ms-campuslab-bookings ─▶ Kafka bookings.events ──▶ report-group ──────────▶ reservas por hora · uso de recursos
+ms-campuslab-audit    ─▶ Kafka audit.timeline  ──▶ report-timeline-group ─▶ tiempo de ciclo (solicitud → devolución)
+                              └─ si un mensaje es inválido o falla ──▶ bookings.events.DLT / audit.timeline.DLT
+Frontend ─▶ BFF GET /api/report/* ─▶ ms-campuslab-report GET /api/report/*
+```
+
+- **Dos consumer groups**, uno por tópico: avanzan a su propio ritmo y si uno falla el otro sigue. Las instancias de cada grupo se reparten las
+  particiones (`concurrency: 3`, un hilo por partición).
+- **Consumidores** (`messaging/consumer`) solo hacen mensajería: interpretan y validan el mensaje (`messaging/support/EventParser`, Bean
+  Validation sobre el DTO tipado) y delegan en `service/KpiReportService`, donde vive la lógica.
+- **Idempotencia**: un evento ya procesado (`eventId`) se ignora; el resumen de `audit.timeline` se guarda con **una fila por reserva** y un
+  resumen más viejo que el guardado se descarta.
+- **Errores** (`config/KafkaConsumerConfig`): mensaje inválido → **directo** a `<tópico>.DLT` (reintentar no lo arregla); falla transitoria →
+  reintentos con backoff exponencial (1 s, 2 s) y luego a la DLT. Nunca bloquea los mensajes siguientes. El `traceId` aparece en cada línea de
+  log (`[trace=...]`).
+- **Contrato con bookings**: bookings publica `resourceId` (no `labId` ni `resources`); las métricas se atribuyen al recurso reservado.
+
+### API (lectura, cualquier usuario autenticado)
+
+| Verbo | Ruta | Qué devuelve |
+|---|---|---|
+| `GET` | `/api/report/kpis?range=last24h` | Reservas por hora y laboratorio |
+| `GET` | `/api/report/top-resources?range=last7d` | Recursos más usados |
+| `GET` | `/api/report/cycle-time?range=last7d` | **Tiempo de ciclo**: reservas devueltas, canceladas y en curso; minutos promedio y máximo de solicitud a devolución (`last24h`, `last7d`, `last30d`) |
+
+### Configuración de Kafka
+
+Todo el cliente está en `application.yml` (`spring.kafka`, `campuslab.report`) y las DLT en `campuslab.kafka.topics` + `config/KafkaTopicConfig`.
+Grupos: `report-group` (`bookings.events`) y `report-timeline-group` (`audit.timeline`). Mismo cliente que audit: `ack-mode: record`, sin
+auto-commit, `CooperativeStickyAssignor`. Las DLT: 3 particiones · 3 réplicas · `delete` · 14 días. Con un Kafka de un solo broker:
+`KAFKA_TOPIC_REPLICAS=1`. Detalle de la topología: `campuslab-infra/kafka/README.md`.
+
+| Variable | Por defecto | Uso |
+|---|---|---|
+| `DB_URL` / `DB_USER` / `DB_PASS` | `jdbc:postgresql://localhost:5432/campuslab_report_db` | Base de datos |
+| `KAFKA_SERVERS` o `KAFKA_BOOTSTRAP_SERVERS` | `localhost:9092` | Kafka (varios brokers separados por coma) |
+| `KAFKA_TOPIC_REPLICAS` / `KAFKA_TOPIC_MIN_ISR` | `3` / `2` | Réplicas de las DLT que declara este servicio |
+
+### Tests
+
+`mvn test` (no necesita Docker). `ReportKafkaFlowTest` prueba la mensajería contra un broker Kafka real **embebido** y con el `application.yml`
+real: los dos grupos, el DTO tipado de cada tópico, validación, reintentos con backoff y DLT con la causa en los headers; `EventParser` se prueba
+con el formato exacto que publican bookings y audit; `KpiReportService` con la base simulada.
+
