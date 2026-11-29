@@ -7,14 +7,69 @@ spring:
 
   jpa:
     hibernate:
-      ddl-auto: update
+      # Flyway crea las tablas (db/migration); Hibernate solo verifica que coincidan con las entidades
+      ddl-auto: validate
     open-in-view: false
 
+  flyway:
+    enabled: true
+    locations: classpath:db/migration
+
+  # --- Kafka: consumimos bookings.events (reservas) y audit.timeline (resumen por reserva) ---
+  # Toda la configuración del cliente está aquí; los tópicos (DLT: particiones, réplicas, retención) más abajo en
+  # campuslab.kafka.topics y se declaran en KafkaTopicConfig. Reintentos y DLT: KafkaConsumerConfig.
   kafka:
-    bootstrap-servers: ${KAFKA_SERVERS:localhost:9092}
+    # Varios brokers separados por coma: si uno cae, el cliente usa los otros para descubrir el clúster.
+    # Clúster del proyecto desde el host: localhost:9092,localhost:9093,localhost:9094
+    bootstrap-servers: ${KAFKA_SERVERS:${KAFKA_BOOTSTRAP_SERVERS:localhost:9092}}
+
+    # Al arrancar, Spring crea los tópicos declarados (KafkaTopicConfig). Si no hay brokers, que no demore el arranque 30 s:
+    # la app arranca igual y los reintenta el primer uso.
+    admin:
+      operation-timeout: 5s
+      close-timeout: 5s
+      properties:
+        default.api.timeout.ms: 5000
+        request.timeout.ms: 5000
+
     consumer:
+      # Consumer group de bookings.events: las instancias de este servicio comparten el grupo y se reparten las
+      # particiones (más instancias = más paralelismo, hasta el número de particiones). audit-group lee el mismo
+      # tópico de forma independiente. El de audit.timeline es otro grupo: campuslab.report.timeline-group.
       group-id: report-group
+      client-id: ms-campuslab-report
+      # Si el grupo es nuevo, se leen los eventos desde el principio: no se pierde historial
       auto-offset-reset: earliest
+      # El offset lo confirma el contenedor DESPUÉS de procesar cada mensaje (listener.ack-mode: record), no un timer:
+      # un mensaje solo se da por leído si se procesó (o se mandó a la DLT)
+      enable-auto-commit: false
+      max-poll-records: 100
+      key-deserializer: org.apache.kafka.common.serialization.StringDeserializer
+      value-deserializer: org.apache.kafka.common.serialization.StringDeserializer
+      properties:
+        # Al sumar o quitar una instancia solo se mueven las particiones necesarias; el resto sigue consumiendo
+        partition.assignment.strategy: org.apache.kafka.clients.consumer.CooperativeStickyAssignor
+        session.timeout.ms: 30000      # sin latidos por 30 s => se considera caído y sus particiones se reasignan
+        heartbeat.interval.ms: 10000   # un tercio de session.timeout.ms
+        max.poll.interval.ms: 300000   # máximo entre dos polls antes de sacar al consumidor del grupo (procesar + reintentos)
+
+    listener:
+      ack-mode: record
+      concurrency: 3                   # hilos consumidores por instancia (= particiones de los tópicos)
+
+    producer:
+      # Este servicio no publica mensajes de negocio: su productor solo escribe en las DLT (republican el texto original)
+      client-id: ms-campuslab-report
+      key-serializer: org.apache.kafka.common.serialization.StringSerializer
+      value-serializer: org.apache.kafka.common.serialization.StringSerializer
+      acks: all                        # una escritura se confirma con las réplicas sincronizadas (min.insync.replicas)
+      retries: 2147483647              # reintenta ante fallos transitorios, acotado por delivery.timeout.ms
+      compression-type: snappy
+      properties:
+        enable.idempotence: true       # un reintento nunca duplica el mensaje en el broker
+        delivery.timeout.ms: 30000
+        request.timeout.ms: 10000
+        max.block.ms: 10000            # sin broker, send() falla en 10 s en vez de colgar el consumidor 60 s
 
   cloud:
     azure:
@@ -33,3 +88,36 @@ spring:
 
 server:
   port: ${SERVER_PORT:8080}
+
+# Tópicos y grupos de este servicio (CONTEXT.md §9). Ver KafkaTopicsProperties / KafkaTopicConfig.
+campuslab:
+  report:
+    bookings-topic: bookings.events      # lo publica ms-campuslab-bookings
+    timeline-topic: audit.timeline       # lo publica ms-campuslab-audit
+    timeline-group: report-timeline-group
+    # Reintentos del consumidor antes de mandar el mensaje a <tópico>.DLT
+    retry:
+      max-attempts: 3
+      initial-interval-ms: 1000
+      multiplier: 2.0
+
+  kafka:
+    topics:
+      # 3 con el clúster del proyecto (3 brokers). Con el Kafka de desarrollo de 1 broker: KAFKA_TOPIC_REPLICAS=1
+      replicas: ${KAFKA_TOPIC_REPLICAS:3}
+      min-insync-replicas: ${KAFKA_TOPIC_MIN_ISR:2}
+      bookings-events-dlt:
+        name: bookings.events.DLT
+        partitions: 3
+        cleanup-policy: delete
+        retention-ms: 1209600000         # 14 días
+      audit-timeline-dlt:
+        name: audit.timeline.DLT
+        partitions: 3
+        cleanup-policy: delete
+        retention-ms: 1209600000
+
+logging:
+  # traceId (MDC): el id de trazabilidad del evento que se está procesando; permite seguir un evento de bookings a audit y report
+  pattern:
+    level: "%5p [trace=%X{traceId:-}]"
