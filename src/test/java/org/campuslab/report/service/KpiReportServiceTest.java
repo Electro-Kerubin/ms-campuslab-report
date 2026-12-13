@@ -63,10 +63,26 @@ class KpiReportServiceTest {
         assertThat(hour.getValue().getLabId()).isEqualTo(3L);
         assertThat(hour.getValue().getBookingsCount()).isEqualTo(1);
 
+        // La solicitud todavía no es un uso del recurso
+        verify(resources, never()).save(any());
+    }
+
+    @Test
+    void elUsoDelRecursoSeCuentaUnaVezAlPasarAEnUsoYEnElDiaDeChile() {
+        // 02:30 UTC del 20-oct = 23:30 del 19-oct en Chile (UTC-3)
+        ZonedDateTime lateNight = ZonedDateTime.parse("2026-10-20T02:30:00Z");
+        for (String status : new String[] {"SOLICITADA", "APROBADA", "EN_PREPARACION", "EN_USO", "DEVUELTA"}) {
+            service.processBookingEvent("ev-" + status, lateNight, new BookingEventPayload(7L, 3L, null, status, null));
+        }
+
         ArgumentCaptor<ResourceUsageMetric> usage = ArgumentCaptor.forClass(ResourceUsageMetric.class);
-        verify(resources).save(usage.capture());
+        verify(resources).save(usage.capture());   // una sola vez, en EN_USO
         assertThat(usage.getValue().getResourceId()).isEqualTo(3L);
         assertThat(usage.getValue().getUsageCount()).isEqualTo(1);
+        assertThat(usage.getValue().getPeriodStart())
+                .isEqualTo(ZonedDateTime.parse("2026-10-19T00:00:00-03:00[America/Santiago]"));
+        assertThat(usage.getValue().getPeriodEnd())
+                .isEqualTo(ZonedDateTime.parse("2026-10-20T00:00:00-03:00[America/Santiago]"));
     }
 
     @Test
@@ -182,6 +198,34 @@ class KpiReportServiceTest {
         assertThat(kpi.returned()).isZero();
         assertThat(kpi.avgCycleMinutes()).isNull();
         assertThat(kpi.maxCycleMinutes()).isNull();
+    }
+
+    @Test
+    void elKpiDeTiempoDeCicloPorRangoUsaLosLimitesYCuentaLosDias() {
+        ZonedDateTime from = ZonedDateTime.parse("2026-12-01T00:00-03:00[America/Santiago]");
+        ZonedDateTime to = ZonedDateTime.parse("2026-12-08T00:00-03:00[America/Santiago]");
+        when(cycles.findByLastEventAtGreaterThanEqualAndLastEventAtLessThan(from, to)).thenReturn(List.of(
+                metric(1L, "DEVUELTA", "2026-12-02T10:00:00Z", "2026-12-02T11:30:00Z", 5, new BigDecimal("90.00")),
+                metric(2L, "CANCELADA", "2026-12-03T10:00:00Z", "2026-12-03T10:05:00Z", 2, null)));
+
+        CycleTimeResponse kpi = service.getCycleTime(from, to);
+
+        assertThat(kpi.days()).isEqualTo(7);
+        assertThat(kpi.returned()).isEqualTo(1);
+        assertThat(kpi.cancelled()).isEqualTo(1);
+        assertThat(kpi.inProgress()).isZero();
+        assertThat(kpi.avgCycleMinutes()).isEqualByComparingTo("90.00");
+    }
+
+    @Test
+    void unRangoDeUnDiaConCambioDeHorarioCuentaComoUnDia() {
+        // En Chile el 6-sep-2026 dura 23 horas (cambio a horario de verano)
+        java.time.ZoneId chile = java.time.ZoneId.of("America/Santiago");
+        ZonedDateTime from = java.time.LocalDate.of(2026, 9, 6).atStartOfDay(chile);
+        ZonedDateTime to = java.time.LocalDate.of(2026, 9, 7).atStartOfDay(chile);
+        when(cycles.findByLastEventAtGreaterThanEqualAndLastEventAtLessThan(from, to)).thenReturn(List.of());
+
+        assertThat(service.getCycleTime(from, to).days()).isEqualTo(1);
     }
 
     // ---------- helpers ----------
