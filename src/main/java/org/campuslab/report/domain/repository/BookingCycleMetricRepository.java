@@ -15,4 +15,7 @@ public interface BookingCycleMetricRepository extends JpaRepository<BookingCycle
     Optional<BookingCycleMetric> findByBookingId(Long bookingId);
 
     List<BookingCycleMetric> findByLastEventAtAfter(ZonedDateTime since);
+
+    /** Reservas cuyo último hecho cae en [from, to). */
+    List<BookingCycleMetric> findByLastEventAtGreaterThanEqualAndLastEventAtLessThan(ZonedDateTime from, ZonedDateTime to);
 }

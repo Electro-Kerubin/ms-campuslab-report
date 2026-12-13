@@ -22,6 +22,7 @@ import org.springframework.transaction.annotation.Transactional;
 import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.time.Duration;
+import java.time.ZoneId;
 import java.time.ZonedDateTime;
 import java.time.temporal.ChronoUnit;
 import java.util.List;
@@ -29,6 +30,10 @@ import java.util.List;
 @Service
 @RequiredArgsConstructor
 public class KpiReportService {
+    /** Zona en la que se agrupan los días de las métricas (la de los usuarios de CampusLab). */
+    public static final ZoneId REPORT_ZONE = ZoneId.of("America/Santiago");
+    static final String STATUS_IN_USE = "EN_USO";
+
     private final BookingEventFactRepository factRepository;
     private final BookingHourlyMetricRepository hourlyMetricRepository;
     private final ResourceUsageMetricRepository resourceMetricRepository;
@@ -60,7 +65,11 @@ public class KpiReportService {
         if ("SOLICITADA".equals(payload.status())) {
             updateHourlyMetric(payload.effectiveLabId(), occurredAt);
         }
-        resources.forEach(resource -> updateResourceMetric(resource, occurredAt));
+        // Un uso por reserva: se cuenta cuando el recurso efectivamente pasa a usarse (EN_USO). Antes se sumaba en
+        // cada cambio de estado, así que una reserva que recorría todo el flujo contaba 5 veces.
+        if (STATUS_IN_USE.equals(payload.status())) {
+            resources.forEach(resource -> updateResourceMetric(resource, occurredAt));
+        }
     }
 
     private void updateHourlyMetric(Long labId, ZonedDateTime occurredAt) {
@@ -77,7 +86,8 @@ public class KpiReportService {
     }
 
     private void updateResourceMetric(BookingResourcePayload resource, ZonedDateTime occurredAt) {
-        ZonedDateTime periodStart = occurredAt.truncatedTo(ChronoUnit.DAYS);
+        // El día es el de Chile (no UTC): así coincide con los rangos from/to que pide Reportería
+        ZonedDateTime periodStart = occurredAt.withZoneSameInstant(REPORT_ZONE).toLocalDate().atStartOfDay(REPORT_ZONE);
         ZonedDateTime periodEnd = periodStart.plusDays(1);
         ResourceUsageMetric metric = resourceMetricRepository
                 .findByResourceIdAndPeriodStartAndPeriodEnd(resource.resourceId(), periodStart, periodEnd)
@@ -135,7 +145,18 @@ public class KpiReportService {
     /** KPI de tiempo de ciclo de las reservas con actividad en los últimos {@code days} días. */
     @Transactional(readOnly = true)
     public CycleTimeResponse getCycleTime(int days) {
-        List<BookingCycleMetric> recent = cycleMetricRepository.findByLastEventAtAfter(ZonedDateTime.now().minusDays(days));
+        return summarizeCycles(days, cycleMetricRepository.findByLastEventAtAfter(ZonedDateTime.now().minusDays(days)));
+    }
+
+    /** KPI de tiempo de ciclo de las reservas cuyo último hecho cae en [from, to). {@code days} = días del rango. */
+    @Transactional(readOnly = true)
+    public CycleTimeResponse getCycleTime(ZonedDateTime from, ZonedDateTime to) {
+        // Redondea por horas: un cambio de horario (día de 23 o 25 h) no debe restar un día.
+        int days = (int) Math.max(1, Math.round(Duration.between(from, to).toHours() / 24.0));
+        return summarizeCycles(days, cycleMetricRepository.findByLastEventAtGreaterThanEqualAndLastEventAtLessThan(from, to));
+    }
+
+    private static CycleTimeResponse summarizeCycles(int days, List<BookingCycleMetric> recent) {
 
         List<BigDecimal> cycles = recent.stream().map(BookingCycleMetric::getCycleMinutes)
                 .filter(java.util.Objects::nonNull).toList();
@@ -161,6 +182,22 @@ public class KpiReportService {
     public List<ResourceUsageMetricResponse> getTopResources(int days) {
         ZonedDateTime since = ZonedDateTime.now().minusDays(days);
         return resourceMetricRepository.findByPeriodStartAfter(since).stream()
+                .sorted(java.util.Comparator.comparing(ResourceUsageMetric::getUsageCount).reversed())
+                .map(ResourceUsageMetricResponse::from).toList();
+    }
+
+    /** Reservas solicitadas por hora en [from, to). */
+    @Transactional(readOnly = true)
+    public List<BookingHourlyMetricResponse> getHourlyMetrics(ZonedDateTime from, ZonedDateTime to) {
+        return hourlyMetricRepository.findByBucketHourGreaterThanEqualAndBucketHourLessThan(from, to).stream()
+                .sorted(java.util.Comparator.comparing(BookingHourlyMetric::getBucketHour))
+                .map(BookingHourlyMetricResponse::from).toList();
+    }
+
+    /** Uso de recursos por día para los días que empiezan en [from, to). */
+    @Transactional(readOnly = true)
+    public List<ResourceUsageMetricResponse> getTopResources(ZonedDateTime from, ZonedDateTime to) {
+        return resourceMetricRepository.findByPeriodStartGreaterThanEqualAndPeriodStartLessThan(from, to).stream()
                 .sorted(java.util.Comparator.comparing(ResourceUsageMetric::getUsageCount).reversed())
                 .map(ResourceUsageMetricResponse::from).toList();
     }

@@ -9,6 +9,8 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 import java.math.BigDecimal;
+import java.time.ZonedDateTime;
+import java.util.List;
 
 import org.campuslab.report.config.SecurityConfig;
 import org.campuslab.report.dto.CycleTimeResponse;
@@ -80,6 +82,43 @@ class ReportControllerTest {
     @Test
     void unRangoDesconocidoEs400() throws Exception {
         mockMvc.perform(get("/api/report/cycle-time").param("range", "last5y").with(jwt()))
+                .andExpect(status().isBadRequest());
+        verifyNoInteractions(service);
+    }
+
+    @Test
+    void conRangoDeFechasSeUsaElDiaCompletoEnHoraDeChile() throws Exception {
+        ZonedDateTime from = ZonedDateTime.parse("2026-12-01T00:00-03:00[America/Santiago]");
+        ZonedDateTime to = ZonedDateTime.parse("2026-12-08T00:00-03:00[America/Santiago]");
+        when(service.getCycleTime(from, to)).thenReturn(new CycleTimeResponse(7, 3, 1, 0, null, null));
+        when(service.getHourlyMetrics(from, to)).thenReturn(List.of());
+        when(service.getTopResources(from, to)).thenReturn(List.of());
+
+        mockMvc.perform(get("/api/report/cycle-time").param("from", "2026-12-01").param("to", "2026-12-07").with(jwt()))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.returned").value(3));
+        mockMvc.perform(get("/api/report/kpis").param("from", "2026-12-01").param("to", "2026-12-07").with(jwt()))
+                .andExpect(status().isOk());
+        mockMvc.perform(get("/api/report/top-resources").param("from", "2026-12-01").param("to", "2026-12-07").with(jwt()))
+                .andExpect(status().isOk());
+
+        verify(service).getCycleTime(from, to);
+        verify(service).getHourlyMetrics(from, to);
+        verify(service).getTopResources(from, to);
+    }
+
+    @Test
+    void unRangoDeFechasInvalidoEs400() throws Exception {
+        // desde posterior a hasta
+        mockMvc.perform(get("/api/report/kpis").param("from", "2026-12-08").param("to", "2026-12-01").with(jwt()))
+                .andExpect(status().isBadRequest());
+        // falta uno de los extremos
+        mockMvc.perform(get("/api/report/top-resources").param("from", "2026-12-01").with(jwt()))
+                .andExpect(status().isBadRequest());
+        // más de 366 días
+        mockMvc.perform(get("/api/report/cycle-time").param("from", "2025-01-01").param("to", "2026-12-01").with(jwt()))
+                .andExpect(status().isBadRequest());
+        // fecha mal escrita
+        mockMvc.perform(get("/api/report/kpis").param("from", "01-12-2026").param("to", "2026-12-07").with(jwt()))
                 .andExpect(status().isBadRequest());
         verifyNoInteractions(service);
     }
